@@ -79,6 +79,13 @@ FEATURE_COLUMNS: list[str] = [
     # 上下文
     "days_since_team_last_game",
     "is_back_to_back",
+    # 球员（阵容火力画像）
+    "home_top5_points_share",
+    "away_top5_points_share",
+    "home_roster_minutes",
+    "away_roster_minutes",
+    "home_absence_rate",
+    "away_absence_rate",
 ]
 
 TARGET_COLUMN = "total"
@@ -249,6 +256,90 @@ def _back_to_back_features(
     return out
 
 
+def _player_roster_features(
+    player_history: dict[str, list[Any]],
+    home: str,
+    away: str,
+    team_games: dict[str, int],
+    window: int = 5,
+) -> dict[str, float]:
+    """球员层特征 —— 双方阵容的火力集中度 + 缺阵率。
+
+    ## 这些特征回答什么
+
+    - `top5_points_share`：得分集中在前 5 人手里的比例。
+      高 = 阵容稳定（主力在）；低 = 角色球员顶上，进攻效率不可预测。
+    - `roster_minutes`：上场分钟总量（相对 240）。缺阵会直接压低这个数。
+    - `absence_rate`：核心球员缺阵比例（伤停的可观测代理）。
+
+    ## 数据来源
+
+    `player_history[team]` 是该队**截至当前比赛**的球员表现历史
+    （按时间推进更新，与 `team_history` 同一套防前视机制）。
+
+    Args:
+        player_history: 球队 -> 球员表现历史列表。
+        home: 主队。
+        away: 客队。
+        team_games: 球队 -> 已打场次（用来算缺阵率）。
+        window: 取每队最近几场的球员。
+
+    Returns:
+        6 个特征（主客各 3 个）。
+    """
+    nan = float("nan")
+    out: dict[str, float] = {}
+
+    for prefix, team in (("home", home), ("away", away)):
+        rows = player_history.get(team) or []
+        games = team_games.get(team, 0)
+
+        if not rows or games <= 0:
+            out[f"{prefix}_top5_points_share"] = nan
+            out[f"{prefix}_roster_minutes"] = nan
+            out[f"{prefix}_absence_rate"] = nan
+            continue
+
+        # 最近 window 场里，每个球员的场均得分
+        recent = rows[-window * 10:] if window > 0 else rows
+        points_by_player: dict[int, list[int]] = {}
+        minutes_by_player: dict[int, list[float]] = {}
+        for row in recent:
+            pid = row.person_id
+            points_by_player.setdefault(pid, []).append(row.points or 0)
+            minutes_by_player.setdefault(pid, []).append(row.minutes or 0.0)
+
+        # 场均得分（按出场场数算，不是按窗口场数）
+        avg_points = {
+            pid: sum(vals) / len(vals) for pid, vals in points_by_player.items() if vals
+        }
+
+        if avg_points:
+            total_avg = sum(avg_points.values())
+            top5 = sorted(avg_points.values(), reverse=True)[:5]
+            out[f"{prefix}_top5_points_share"] = (
+                sum(top5) / total_avg if total_avg > 0 else nan
+            )
+        else:
+            out[f"{prefix}_top5_points_share"] = nan
+
+        # 上场分钟总量（相对 240 分钟基准）
+        # 按**场次**算，不是按球员行数 —— 一场有 10 个球员行，
+        # 但那是一场比赛，不是 10 场
+        minutes_total = sum(sum(vals) for vals in minutes_by_player.values())
+        out[f"{prefix}_roster_minutes"] = (
+            minutes_total / games if games > 0 else nan
+        )
+
+        # 缺阵率：出场人数 / 球队场次
+        active_players = len(avg_points)
+        out[f"{prefix}_absence_rate"] = (
+            max(0.0, 1.0 - active_players / games) if games > 0 else nan
+        )
+
+    return out
+
+
 def build_training_set(
     games: Sequence[dict[str, Any]],
     window: int = 10,
@@ -278,6 +369,10 @@ def build_training_set(
 
     # 球队历史（随处理推进而更新 —— 天然防前视）
     team_history: dict[str, list[TeamGameRecord]] = {}
+
+    # 球员历史（同一套防前视机制：处理第 i 场时只有第 0..i-1 场）
+    player_history: dict[str, list[Any]] = {}
+    team_games: dict[str, int] = {}
 
     samples: list[TrainingSample] = []
 
@@ -312,6 +407,11 @@ def build_training_set(
             features[key] = value
 
         features.update(_back_to_back_features(game_date, team_history, home, away))
+
+        # 球员层特征
+        features.update(
+            _player_roster_features(player_history, home, away, team_games, window)
+        )
 
         # 目标
         home_score = game.get("home_score")
@@ -360,5 +460,12 @@ def build_training_set(
                     overtime=bool(game.get("overtime")),
                 )
             )
+
+            # 球员历史 —— 同样放在特征计算之后
+            for row in game.get("player_stats") or []:
+                team = row.team
+                player_history.setdefault(team, []).append(row)
+            team_games[home] = team_games.get(home, 0) + 1
+            team_games[away] = team_games.get(away, 0) + 1
 
     return TrainingSet(samples=samples, columns=cols)

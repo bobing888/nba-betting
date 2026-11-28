@@ -152,7 +152,31 @@ rm -rf .ruff_cache
 | 回测排除 `sharp_deviation` 低估了模型上限 | ❌ 对本次回测无影响。`sharp_deviation = 共识线 − Pinnacle 线`，而 **Kaggle fixture 没有 `pinnacle_line` 字段**，恒为 NaN。且模型实际**已包含** `open_total` + `line_delta`（未被排除），1,166/1,315 场有开盘≠收盘的线移动 |
 | 真实赔率应用 `close_odds` 而非去水公平赔率 | ✅ 成立，已记录为待办：ROI 当前是**乐观上界**（用了无水公平赔率 `1/p_no_vig`） |
 
-### 遗留待办（并行开发中提出、尚未解决）
+### M0 归档守护进程（已上线）
+
+自建盘口归档是本项目**长期独家数据资产**的来源 —— theoddsgap 免费层
+「最近一周」历史一周就翻页，**错过就永久丢失**。
+
+| 项 | 值 |
+|---|---|
+| 服务器 | `206.187.211.211`（Ubuntu 22.04 + systemd） |
+| 目录 / 日志 | `/opt/nba-betting` · `/var/log/nba-archive.log` |
+| unit | `nba-archive.service`（enabled + `Restart=always`） |
+
+**自适应频率**（判定依据 = 离开赛最近的那场未完赛比赛）：
+
+| 档位 | 间隔 | 触发 |
+|---|---|---|
+| `off_season` | 30 分钟 | 距开赛 > 1 小时 |
+| `pre_game_1h` | 5 分钟 | 距开赛 ≤ 1 小时 |
+| `pre_game_10m` | 1 分钟 | 距开赛 ≤ 10 分钟 |
+
+实测：`round 1 done: written=859 tier=off_season interval=1800s`；
+`kill -9` 后 systemd 自动拉起（新 PID + 新 `run_id`）。
+
+详见 `docs/design/archive-daemon-deployment.md`。
+
+## 遗留待办（并行开发中提出、尚未解决）
 
 | # | 事项 | 优先级 | 说明 |
 |---|---|---|---|
@@ -161,7 +185,75 @@ rm -rf .ruff_cache
 | 3 | `run_walk_forward` 的 db 集成层收回 `backend/backtest/` | 🟢 低 | 真实数据行构造逻辑还散在 `scripts/real_backtest_smoke.py` 里，未收回正式模块 |
 | 4 | 钉钉机器人「加签」模式（`timestamp` + `sign`） | 🟢 低 | 开了加签的机器人当前推送会失败（不崩，只记 warning） |
 | 5 | Judge 结构噪声剥离正则用**真实推送文案**回放校准 | 🟢 低 | 当前是启发式（P10 标签 / 列表序号 / 区间连接号），可能误杀合法文案（误拒方向安全 —— 降级到模板，不会产出错误内容） |
-| 6 | 补**模型信号**（球员状态 / 伤停 / 阵容匹配） | 🔴 高 | 这才是当前的真瓶颈 —— 详见上文「诚实的回测结论」 |
+| 6 | ~~补**模型信号**（球员状态 / 伤停 / 阵容匹配）~~ | ✅ 已落地 | 已实现：`BoxScoreStore` 落库 + `player_form.py` 特征 + `db_loader.py` 组装。**待重跑回测验证是否改善模型**（见下文「球员信号」） |
+| 7 | **球员信号的回测验证** | 🔴 高 | 特征已接入，但 43 场样本太少（不够训练）。需要把 Kaggle 1,315 场也补上 boxscore 才能做统计验证 |
+
+## 球员信号（2026-11-28 落地）
+
+### 为什么需要
+
+回测结论是模型 Brier 0.2632 / Log loss 0.7218，**两项都差于市场基线**
+（0.2500 / 0.6931）。诊断：球队级特征与残差的相关性只有 -0.06 ~ -0.09，
+而收盘线本身就有 r=0.41。
+
+球队级特征回答不了三个问题，而这三个问题**直接决定总分**：
+
+1. 核心球员今天打不打？（伤停）
+2. 这个阵容比上周强还是弱？
+3. 会不会因为少了主力而节奏变慢？
+
+### 已实现
+
+| 模块 | 作用 |
+|---|---|
+| `backend/collectors/boxscore_store.py` | BoxScore → `player` / `player_game_stat` 表。幂等、DNP 跳过、未知比赛跳过、顺带回填比分 |
+| `backend/features/player_form.py` | 球员近况特征：滚动得分/分钟/效率/出勤/缺阵/趋势。防前视（只用目标日之前的比赛） |
+| `backend/features/db_loader.py` | 从 DB 组装训练集（含球员表现挂载 + 盘口共识线聚合） |
+| `backend/features/builder.py` | 新增 6 个球队级球员特征列 |
+
+新增特征列：
+
+```
+home_top5_points_share    away_top5_points_share    # 得分集中度（阵容稳定性）
+home_roster_minutes       away_roster_minutes       # 上场分钟总量
+home_absence_rate         away_absence_rate         # 缺阵率（伤停代理）
+```
+
+### 数据现状（实测）
+
+```
+player:              442 名球员
+player_game_stat:    969 行（43 场 × ~22.5 人）
+得分守恒校验:        0/43 场不一致（球员得分和 == 比分和）
+DNP 残留:            0 行
+```
+
+真实特征值（最后一轮）：
+
+```
+home_roster_minutes    ≈ 240.0   ← 正好是 48 比赛分钟 × 5 人
+home_top5_points_share ≈ 0.70-0.83 ← 前 5 人拿 70-83% 的分（符合实际）
+home_absence_rate      = 0.000
+```
+
+### 回填命令
+
+```bash
+python -m backend.cli.main backfill-boxscore --delay-seconds 0.5
+```
+
+幂等 —— 可反复跑。已回填 43/43 场，0 失败。
+
+### ⚠️ 诚实的结论
+
+**特征已接通，但模型效果还没验证。** 43 场样本不够训练一个能打败市场的模型。
+
+要真正验证「球员信号能否改善模型」，需要：
+
+1. 把 Kaggle 的 1,315 场历史比赛也补上 boxscore（NBA CDN 有 2025-26 赛季全部 boxscore）
+2. 重跑 walk-forward 回测，对比 Brier / Log loss / CLV
+
+在此之前，**不能说球员特征改善了模型** —— 只能说数据通了、特征算出来了、逻辑防前视验证过了。
 
 ## 文档
 

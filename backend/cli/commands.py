@@ -394,6 +394,103 @@ def cmd_collect(
     return 0
 
 
+# ── boxscore 回填（球员数据）───────────────────────────────
+
+
+def cmd_backfill_boxscore(
+    limit_games: int = 0,
+    database_url: Optional[str] = None,
+    delay_seconds: float = 0.3,
+) -> int:
+    """回填历史比赛的 boxscore（球员 + 球队统计）。
+
+    从 `game` 表取已入库的比赛，逐场拉 NBA CDN 的 boxscore 并落库。
+
+    为什么需要：`player_game_stat` 是**历史训练数据的核心表**
+    （设计文档原话），空着就等于整个球员层没法用 —— 球员近况、
+    出勤、剧本特征都算不出来。
+
+    Args:
+        limit_games: 只处理前 N 场（0 = 不限）。调试用。
+        database_url: 覆盖数据库 URL。
+        delay_seconds: 每场之间的间隔（别把 CDN 打死）。
+
+    Returns:
+        进程退出码（0 = 成功）。
+    """
+    import time
+
+    from sqlalchemy import select
+
+    from backend.collectors.boxscore_store import BoxScoreStore
+    from backend.collectors.nba_cdn import NbaCdnCollector
+    from backend.models.game import Game
+
+    factory = _session_factory(database_url)
+
+    with factory() as session:
+        game_ids = list(
+            session.execute(
+                select(Game.game_id).order_by(Game.game_date.asc())
+            ).scalars().all()
+        )
+
+    if limit_games > 0:
+        game_ids = game_ids[:limit_games]
+
+    if not game_ids:
+        print("⚠️ game 表是空的 —— 先跑 backfill 灌赛程")
+        return 1
+
+    collector = NbaCdnCollector()
+    totals = {"ok": 0, "failed": 0, "stats": 0, "players": 0, "unknown": 0}
+
+    for index, game_id in enumerate(game_ids, start=1):
+        try:
+            boxscore = collector.fetch_boxscore(game_id)
+        except Exception as exc:  # noqa: BLE001
+            totals["failed"] += 1
+            logger.warning("boxscore %s failed: %s", game_id, exc)
+            continue
+
+        if not boxscore.home_players and not boxscore.away_players:
+            # 比赛还没开打（boxscore 只有框架）
+            totals["failed"] += 1
+            continue
+
+        try:
+            with factory() as session:
+                result = BoxScoreStore(session).store(boxscore)
+                session.commit()
+        except Exception as exc:  # noqa: BLE001
+            totals["failed"] += 1
+            logger.warning("store %s failed: %s", game_id, exc)
+            continue
+
+        totals["ok"] += 1
+        totals["stats"] += result.game_stats_written
+        totals["players"] += result.players_written
+        totals["unknown"] += result.skipped_unknown_game
+
+        if index % 10 == 0 or index == len(game_ids):
+            print(
+                f"  进度 {index}/{len(game_ids)}："
+                f"成功 {totals['ok']}，失败 {totals['failed']}，"
+                f"球员统计 {totals['stats']} 行"
+            )
+
+        if delay_seconds > 0 and index < len(game_ids):
+            time.sleep(delay_seconds)
+
+    print(
+        f"boxscore 回填完成：{totals['ok']}/{len(game_ids)} 场成功，"
+        f"失败 {totals['failed']} 场，"
+        f"写入 {totals['stats']} 行球员统计 / {totals['players']} 行球员，"
+        f"跳过未知比赛 {totals['unknown']} 场。"
+    )
+    return 0
+
+
 # ── backfill ──────────────────────────────────────────────
 
 

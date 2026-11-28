@@ -50,6 +50,19 @@ def backfill(
     raise typer.Exit(code=code)
 
 
+@app.command("backfill-boxscore")
+def backfill_boxscore(
+    limit_games: int = typer.Option(0, help="只处理前 N 场（0 = 不限）"),
+    delay_seconds: float = typer.Option(0.3, help="每场之间的间隔秒数"),
+) -> None:
+    """回填历史比赛 boxscore（球员 + 球队统计）。"""
+    commands.setup_cli_logging()
+    code = commands.cmd_backfill_boxscore(
+        limit_games=limit_games, delay_seconds=delay_seconds
+    )
+    raise typer.Exit(code=code)
+
+
 @app.command()
 def recommend(
     as_of: str = typer.Option("today", help="today 或 YYYY-MM-DD（ET 日期）"),

@@ -50,6 +50,14 @@ class PlayerGameStat(Base):
     person_id: Mapped[int] = mapped_column(
         Integer, ForeignKey("player.person_id"), primary_key=True
     )
+    # 该场比赛这支球员代表的球队 —— **必须有**：
+    # 没有它就无法把一场比赛的球员拆成主客两队，算不出
+    # 「本队上场分钟」「本队得分集中度」这类球队级球员特征。
+    # 注意：不能靠 `player.team_id` 反推 —— 球员转会后那会变，
+    # 用旧比赛的 boxscore 回填就会把历史归属搞错。
+    team_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("team.team_id"), nullable=True, index=True
+    )
 
     minutes: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     points: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
