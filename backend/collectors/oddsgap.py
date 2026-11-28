@@ -186,3 +186,64 @@ class OddsGapCollector:
             "total_lines": len(rows),
             "games": len({r.source_ref for r in rows}),
         }
+
+    def snapshot_rows(self) -> list[dict]:
+        """返回待写入 `odds_snapshot` 的行（调度器 `ArchiveScheduler` 接口）。
+
+        ## 为什么需要这个方法
+
+        `ArchiveScheduler._collect_rows` 优先找 `snapshot_rows()`，
+        找不到才退回 `poll()` —— 而 `poll()` 只返回**计数**，
+        于是调度器会写出 0 行（本地实测确认）。
+        所以归档路径必须提供这个方法。
+
+        ## 与 CLI `collect` 命令的关系
+
+        两边共用同一套映射 + 共识聚合逻辑（`_build_game_id_mapper` /
+        `_consensus_per_book` / `_tricode_from_full_name`），
+        **不重造第二套实现** —— 见 AGENTS.md 规则 3「新旧并存」禁令。
+
+        Returns:
+            快照行列表（每行含 game_id / book / line / odds / opening_line ...）。
+            映射不上 NBA 官方 game_id 的行直接跳过（外键约束要求官方 id）。
+        """
+        from backend.cli.commands import _build_game_id_mapper, _consensus_per_book
+        from backend.collectors.backfill import _tricode_from_full_name
+        from backend.core.timeutil import game_date_et
+
+        rows = self.fetch_totals()
+        if not rows:
+            return []
+
+        mapper = _build_game_id_mapper()
+
+        mapped: list[dict] = []
+        for row in rows:
+            commence = row.commence_time
+            if commence is None:
+                continue
+
+            matched = mapper.find(
+                commence,
+                game_date_et(commence),
+                _tricode_from_full_name(row.away),
+                _tricode_from_full_name(row.home),
+            )
+            if matched is None:
+                continue
+
+            mapped.append(
+                {
+                    "game_id": matched.game_id,
+                    "book": row.book,
+                    "line": row.line,
+                    "opening_line": row.pinnacle_open_line,
+                    "odds": row.close_odds,
+                    "opening_odds": row.pinnacle_open_price,
+                    "trend": None,
+                    "source": self.source,
+                }
+            )
+
+        # 每家公司每轮只留一行共识线（否则撞 UNIQUE 约束）
+        return _consensus_per_book(mapped)
