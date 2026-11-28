@@ -47,7 +47,7 @@ from typing import Optional
 from sqlalchemy import select
 
 from backend.collectors.scheduler import ArchiveScheduler
-from backend.core.logging import get_logger
+from backend.core.logging import get_logger, setup_logging
 from backend.core.timeutil import utc_now
 from backend.models.game import Game
 
@@ -183,6 +183,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         help="状态文件路径（记录轮次与健康度）",
     )
     args = parser.parse_args(argv)
+
+    # 必须配好 logging —— 否则 logger.info 全部丢失，
+    # systemd 重定向到日志文件后就是一片空白（本地实测踩过）
+    setup_logging("INFO")
 
     from backend.cli.commands import _session_factory
 
