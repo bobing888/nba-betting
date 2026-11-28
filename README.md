@@ -1,5 +1,7 @@
 # NBA 大小分盘口分析系统
 
+[![CI](https://github.com/bobing888/nba-betting/actions/workflows/ci.yml/badge.svg)](https://github.com/bobing888/nba-betting/actions/workflows/ci.yml)
+
 只做**大小分（Totals / Over-Under）**，不做让分盘。
 目标：每天给出「当天最好买的一场大小分 + 最好的那个盘口」及可解释理由。
 
