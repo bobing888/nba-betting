@@ -111,6 +111,101 @@ def test_client_does_not_retry_4xx_except_429(monkeypatch):
     assert len(calls) == 1
 
 
+def test_request_treats_403_as_retryable(monkeypatch):
+    """403 必须是**可重试**状态。
+
+    cdn.nba.com 前面挂的是 Akamai —— 请求过密时它返回
+    **403 + `<Error><Code>AccessDenied</Code>`**（不是标准的 429）。
+    那不是「没权限」，是「太快了」。
+
+    实测：批量回填 boxscore 时，第 2~3 个请求就开始 403，
+    退避重试后完全正常。所以 403 必须走 `_RetryableStatus` 分支，
+    否则批量任务会被直接打断。
+
+    ⚠️ **403 有两种含义**（见 `test_403_also_means_resource_not_found`）：
+    除限流外，Akamai 对**不存在的静态文件**也返回 403 而不是 404。
+    批量脚本必须自己区分，否则会对空洞 ID 白白退避重试 15s。
+    """
+    client = HttpClient(max_retries=1)
+    slept = []
+
+    class FakeResponse:
+        status_code = 403
+        content = b"denied"
+        text = "<Error><Code>AccessDenied</Code></Error>"
+
+    monkeypatch.setattr(
+        "backend.collectors.http.curl_requests.request",
+        lambda *a, **kw: FakeResponse(),
+    )
+    client._sleep = slept.append
+
+    with pytest.raises(HttpStatusError) as excinfo:
+        client.get_text("https://cdn.nba.com/boxscore/x.json")
+
+    assert excinfo.value.status_code == 403
+    # 403 走了重试路径 → 至少睡过一次（说明被判为可重试）
+    assert len(slept) >= 1
+
+
+@pytest.mark.network
+def test_403_also_means_resource_not_found():
+    """Akamai 对**不存在的静态文件**返回 403，而不是 404。
+
+    ## 为什么这条测试重要
+
+    NBA CDN 挂在 Akamai 上，它对不存在的 `static/json/...` 路径
+    返回 **403 + `<Error><Code>AccessDenied</Code>`**，
+    和「限流」时的 403 **一模一样**。
+
+    实测（2026-11-28）：
+    ```
+    boxscore_0022500001.json  -> 200  （存在，2025-26 揭幕战）
+    boxscore_0022501231.json  -> 403  （不存在）
+    boxscore_0022501240.json  -> 403  （超出赛季范围）
+    ```
+
+    ## 踩过的坑
+
+    回填脚本原来把 gameId 拼成 `00225` + 4 位（9 字符，如 `002250001`），
+    而正确格式是 `00225` + 5 位（10 字符，如 `0022500001`）。
+    结果**每一个 ID 都不存在**、每一个都 403，
+    一度被误判成「Akamai 封禁 IP」，白白绕去研究 ESPN 备用数据源。
+
+    ## 契约
+
+    调用方看到 403 时**不能**直接断定「被限流」，
+    也不能断定「资源不存在」—— 两者响应体相同。
+    需要自己用「单次不重试的探测请求」区分：
+    - 不存在的 ID -> 跳过
+    - 真限流 -> 退避重试
+
+    这条测试锁住「403 == 不存在」这个事实，防止有人把它改成 404 语义。
+    """
+    from backend.collectors.http import HttpClient
+
+    # 单次请求，不重试 —— 区分「不存在」靠的是「重试后仍然是 403」
+    probe = HttpClient(max_retries=0)
+
+    existing_url = (
+        "https://cdn.nba.com/static/json/liveData/boxscore/boxscore_0022500001.json"
+    )
+    missing_url = (
+        "https://cdn.nba.com/static/json/liveData/boxscore/boxscore_0022501231.json"
+    )
+
+    # 存在的 ID -> 200
+    payload = probe.get_json(existing_url)
+    assert payload.get("game", {}).get("gameId") == "0022500001"
+
+    # 不存在的 ID -> 403（**不是 404**）
+    with pytest.raises(HttpStatusError) as excinfo:
+        probe.get_json(missing_url)
+    assert excinfo.value.status_code == 403
+    # 关键：不是 404 —— Akamai 对不存在的静态文件也用 403
+    assert excinfo.value.status_code != 404
+
+
 @pytest.mark.network
 def test_real_nba_cdn_request_succeeds_with_impersonation():
     """真实网络：curl_cffi 伪装必须能过 CDN。

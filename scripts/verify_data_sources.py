@@ -5,9 +5,7 @@ Re-runs the critical assertions so the docs' claims are backed by fresh evidence
 """
 import csv
 import io
-import json
 import sys
-from collections import Counter
 
 from curl_cffi import requests
 

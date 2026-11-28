@@ -130,8 +130,15 @@ class HttpClient:
             return response.content
 
         body = response.text
-        # 429 与 5xx 可重试；其余 4xx 直接失败
-        if status == 429 or status >= 500:
+        # 可重试的状态：429（限流）、5xx（服务端错误）、**403（NBA CDN 的限流信号）**
+        #
+        # 403 为什么要重试：cdn.nba.com 前面挂的是 Akamai，
+        # 短时间请求过密时它返回 **403 + `<Error><Code>AccessDenied</Code>`**
+        # （而不是标准的 429）。这不是「没权限」，而是「太快了」。
+        # 实测：连续请求 boxscore 时第 2~3 个就开始 403，
+        # 慢一点（间隔 1s+）就完全正常 —— 所以必须退避重试，
+        # 否则批量回填会被打断。
+        if status == 429 or status == 403 or status >= 500:
             raise _RetryableStatus(url, status, body)
         raise HttpStatusError(url, status, body)
 
@@ -158,8 +165,11 @@ class HttpClient:
                 )
 
             if attempt <= self.max_retries:
-                # 指数退避：1s, 2s, 4s（上限 8s）
-                self._sleep(min(2 ** (attempt - 1), 8))
+                # 指数退避：1s, 2s, 4s, 8s（上限 16s）
+                #
+                # 403 限流需要更长的退避 —— 连续 403 说明 Akamai 已经
+                # 把这个客户端标记了，等 16s 再试比快速重试成功率更高。
+                self._sleep(min(2 ** (attempt - 1), 16))
 
         assert last_error is not None
         if isinstance(last_error, _RetryableStatus):
