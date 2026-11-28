@@ -142,6 +142,27 @@ rm -rf .ruff_cache
 
 复现：`/usr/bin/python3 scripts/real_backtest_smoke.py` + `scripts/backtest_diagnostics.py`
 
+### 已核查排除的三个「信号丢失」疑虑
+
+并行开发时各任务提过三个疑虑，实测后**全部证伪**（记录在此避免重复排查）：
+
+| 疑虑 | 实测结论 |
+|---|---|
+| `odds_snapshot` 唯一键 `(game_id, book, captured_at)` 会丢非共识线 | ❌ 不成立。盘口线存于 **`total_line`** 表，唯一键是 `(game_id, source, book, line, side)` —— 实测**单场 20 家公司 × 最多 18 个不同线**（7,514 行）。`movement_pp` / `pinnacle_open_line` **7,514 行全部非空**，盘口移动与锐盘信号都在 |
+| 回测排除 `sharp_deviation` 低估了模型上限 | ❌ 对本次回测无影响。`sharp_deviation = 共识线 − Pinnacle 线`，而 **Kaggle fixture 没有 `pinnacle_line` 字段**，恒为 NaN。且模型实际**已包含** `open_total` + `line_delta`（未被排除），1,166/1,315 场有开盘≠收盘的线移动 |
+| 真实赔率应用 `close_odds` 而非去水公平赔率 | ✅ 成立，已记录为待办：ROI 当前是**乐观上界**（用了无水公平赔率 `1/p_no_vig`） |
+
+### 遗留待办（并行开发中提出、尚未解决）
+
+| # | 事项 | 优先级 | 说明 |
+|---|---|---|---|
+| 1 | `recommend` 命令改为**先算再读** | 🟡 中 | 目前只读 `recommendation` 表，不触发计算。首次运行时显示「今日无满足门槛的盘口」，但真实原因是「还没算过」—— **文案有误导性**。`backend/api/repository.py` 已预留 `set_recommendation_provider()` 注入点，TASK 12 落地后接线即可 |
+| 2 | ROI 改用真实 `close_odds` | 🟡 中 | 当前用无水公平赔率 `1/p_no_vig`，是乐观上界。`total_line.close_odds` 有真实赔率可用 |
+| 3 | `run_walk_forward` 的 db 集成层收回 `backend/backtest/` | 🟢 低 | 真实数据行构造逻辑还散在 `scripts/real_backtest_smoke.py` 里，未收回正式模块 |
+| 4 | 钉钉机器人「加签」模式（`timestamp` + `sign`） | 🟢 低 | 开了加签的机器人当前推送会失败（不崩，只记 warning） |
+| 5 | Judge 结构噪声剥离正则用**真实推送文案**回放校准 | 🟢 低 | 当前是启发式（P10 标签 / 列表序号 / 区间连接号），可能误杀合法文案（误拒方向安全 —— 降级到模板，不会产出错误内容） |
+| 6 | 补**模型信号**（球员状态 / 伤停 / 阵容匹配） | 🔴 高 | 这才是当前的真瓶颈 —— 详见上文「诚实的回测结论」 |
+
 ## 文档
 
 | 文件 | 内容 |
