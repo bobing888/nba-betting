@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: lint + test (py${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # pyproject 约束 requires-python = ">=3.9,<3.13"
+        python-version: ["3.9", "3.10", "3.11", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          # 显式列 lightgbm：部分平台 wheel 缺失，需要源码编译
+          python -m pip install "lightgbm>=4.5"
+          python -m pip install -e ".[dev]"
+
+      - name: ruff lint
+        run: |
+          # --no-cache：避免读到旧的缓存快照（--fix 后复检会假阳性）
+          ruff check backend/ tests/ --no-cache
+
+      - name: pytest
+        run: |
+          pytest tests/ -q
+        env:
+          # 网络测试默认关闭；需要时手动开
+          RUN_NETWORK_TESTS: "0"
+
+  self-check:
+    name: verify.sh 入口自检
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "lightgbm>=4.5"
+          python -m pip install -e ".[dev]"
+
+      - name: 跑统一验证入口
+        run: bash scripts/verify.sh
+        env:
+          PYTHON: python

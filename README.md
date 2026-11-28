@@ -44,6 +44,37 @@ RUN_NETWORK_TESTS=1 /usr/bin/python3 scripts/verify_data_sources.py
 /usr/bin/python3 -m backend.cli.main recommend --as-of today
 ```
 
+## 验证（lint + 测试）
+
+**统一入口**（推荐）：
+
+```bash
+bash scripts/verify.sh            # lint + 全量测试
+bash scripts/verify.sh --lint     # 只 lint
+bash scripts/verify.sh --tests    # 只跑测试
+```
+
+### ⚠️ lint 复检必须带 `--no-cache`
+
+**不要用** `ruff check --fix && ruff check` 这种连写：
+
+```bash
+# ❌ 会假阳性：第二次 check 复用 --fix 之前的缓存快照，报出已修掉的错
+/usr/bin/python3 -m ruff check backend/ tests/ --fix --unsafe-fixes && \
+/usr/bin/python3 -m ruff check backend/ tests/
+```
+
+`--fix` 会写缓存，紧随其后的第二次 `check` 可能读到**修复前**的快照，打印出
+并不存在的 "Found N errors"。2026-11-28 就这么误报了 4 个 error，实际为 0。
+
+```bash
+# ✅ 正确：清缓存 + 复检带 --no-cache
+rm -rf .ruff_cache
+/usr/bin/python3 -m ruff check backend/ tests/ --no-cache
+```
+
+`scripts/verify.sh` 已经把这条规则固化，直接用它即可。
+
 ## 数据源
 
 | 用途 | 源 | 成本 |

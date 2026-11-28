@@ -8,6 +8,12 @@ data/
 *.db-shm
 *.sqlite
 
+# 归档包（但测试 fixture 例外 —— 见下）
+*.zip
+*.tar.gz
+*.rar
+!tests/fixtures/*.zip
+
 # Python
 __pycache__/
 *.py[cod]
