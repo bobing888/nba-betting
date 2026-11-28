@@ -22,7 +22,7 @@ import json
 import os
 import subprocess
 import sys
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -91,8 +91,22 @@ def _resolve_day(as_of: Optional[str]) -> date:
 def render_recommendations(items: list[RecommendationOut], day: date) -> str:
     """把推荐渲染成人能直接读的文本。
 
-    格式刻意做成「一眼能扫完」：第一行是对阵 + 侧别 + 盘口线，
-    后面才是数字。手机上读飞书卡片 / 终端输出都是这个顺序。
+    ⚠️ **已废弃** —— 保留仅为向后兼容，CLI 不再调用它。
+
+    原因：项目里一度存在**三套**渲染实现
+    （`backend.recommend.service` / `backend.cli.commands` / `backend.notify.renderer`），
+    同一个概念三套实现，用户看到的 txt 和飞书卡片会对不上
+    （AGENTS.md 规则 3：不允许「同一个概念两套实现」）。
+
+    现在**唯一**的渲染入口是 `backend.notify.renderer.render_card`，
+    CLI 通过 `backend.notify.adapter.render_card_for` 调用它。
+
+    Args:
+        items: 推荐列表。
+        day: 日期。
+
+    Returns:
+        文本清单。
     """
     header = f"# NBA 大小分推荐 · {day.isoformat()}"
     if not items:
@@ -144,7 +158,13 @@ def write_recommendation_files(
     json_path.write_text(
         json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
-    txt_path.write_text(render_recommendations(items, day), encoding="utf-8")
+    # 文本清单与推送卡片用**同一个渲染器** ——
+    # 两套渲染会造成「同一个概念两套实现」，用户看到的 txt 和飞书卡片会对不上。
+    from backend.notify.adapter import render_card_for
+
+    txt_path.write_text(
+        render_card_for(items, datetime.now(timezone.utc)), encoding="utf-8"
+    )
 
     logger.info("wrote %s and %s", json_path, txt_path)
     return json_path, txt_path
@@ -170,7 +190,9 @@ def cmd_recommend(
 
     json_path, txt_path = write_recommendation_files(items, day, output_dir)
 
-    print(render_recommendations(items, day))
+    from backend.notify.adapter import render_card_for
+
+    print(render_card_for(items, datetime.now(timezone.utc)))
     print(f"已落盘：{json_path}")
     print(f"已落盘：{txt_path}")
     return 0
@@ -475,20 +497,23 @@ def cmd_notify(
         )
         return 1
 
-    # 卡片渲染由 TASK 16 提供；这里先落盘，推送走 webhook 的通用文本消息。
+    # 卡片渲染统一走推送层（backend.notify）——
+    # CLI 自己再写一套渲染会造成「同一个概念两套实现」（AGENTS.md 规则 3）。
+    # adapter 负责把 API 层的 RecommendationOut 翻译成渲染器的字段契约。
+    from backend.notify.adapter import render_card_for
+    from backend.notify.dingtalk import build_dingtalk_payload
+    from backend.notify.feishu import build_feishu_payload
+
+    text = render_card_for(items, datetime.now(timezone.utc))
+    payload = (
+        build_feishu_payload(text) if target == "feishu" else build_dingtalk_payload(text)
+    )
+
     from backend.collectors.http import HttpClient
 
-    text = render_recommendations(items, day)
     client = HttpClient()
     try:
-        if target == "feishu":
-            response = client.post_json(
-                webhook, {"msg_type": "text", "content": {"text": text}}
-            )
-        else:
-            response = client.post_json(
-                webhook, {"msgtype": "text", "text": {"content": text}}
-            )
+        response = client.post_json(webhook, payload)
     except Exception as exc:  # noqa: BLE001
         print(f"❌ 推送失败：{exc}", file=sys.stderr)
         return 1

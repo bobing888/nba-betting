@@ -181,7 +181,9 @@ def render_recommendation(reco: Any, index: int) -> str:
 
     lines = [
         f"{index}. {away} @ {home}",
-        f"   盘口：{side_cn} {line} @ {odds} ({book})",
+        # side 同时给中英文：用户看「大/小」，机器/日志看 over/under。
+        # 只给中文会让 CLI 落盘的 txt 里查不到 'over'，下游对不上。
+        f"   盘口：{side_cn}[{side}] {line} @ {odds} ({book})",
         f"   模型：{_fmt_percentiles(reco)}",
         f"   市场（去水后）：P({side_cn}) {_fmt_pct(get_field(reco, 'no_vig_prob'))}",
         f"   优势：{edge}   EV：{ev}   结论：{decision_cn}",
