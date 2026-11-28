@@ -13,12 +13,24 @@ concurrency:
 jobs:
   verify:
     name: lint + test (py${{ matrix.python-version }})
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        # pyproject 约束 requires-python = ">=3.9,<3.13"
-        python-version: ["3.9", "3.10", "3.11", "3.12"]
+        include:
+          # pyproject 约束 requires-python = ">=3.9,<3.13"
+          #
+          # 3.9 必须锁 ubuntu-22.04：ubuntu-26.04 的 setup-python 已不再提供
+          # Python 3.9（实测报错 "The version '3.9' ... was not found for Ubuntu 26.04"）。
+          # 3.10+ 用 latest 即可。
+          - os: ubuntu-22.04
+            python-version: "3.9"
+          - os: ubuntu-latest
+            python-version: "3.10"
+          - os: ubuntu-latest
+            python-version: "3.11"
+          - os: ubuntu-latest
+            python-version: "3.12"
 
     steps:
       - uses: actions/checkout@v4
