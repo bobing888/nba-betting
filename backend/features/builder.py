@@ -45,6 +45,9 @@ FEATURE_COLUMNS: list[str] = [
     "market_prob_delta",
     "sharp_deviation",
     "n_books",
+    # 开盘视角（赛前信息）
+    "open_vs_expected_gap",
+    "open_line_vs_avg_total",
     # 球队（主）
     "home_avg_points_for",
     "home_avg_points_against",
@@ -86,9 +89,21 @@ FEATURE_COLUMNS: list[str] = [
     "away_roster_minutes",
     "home_absence_rate",
     "away_absence_rate",
+    # 球员（个体粒度 —— 核心球员出勤缺口 + 首发连续性）
+    "home_core_absence_rate",
+    "away_core_absence_rate",
+    "home_core_minutes_loss",
+    "away_core_minutes_loss",
+    "home_starter_continuity",
+    "away_starter_continuity",
 ]
 
 TARGET_COLUMN = "total"
+
+# 核心球员人数（取场均得分 Top3）
+CORE_PLAYER_COUNT = 3
+# 单个球员每场上场分钟上限（用于计算应有的分钟基线）
+CORE_MINUTES_PER_GAME = 36.0
 
 
 @dataclass
@@ -185,6 +200,7 @@ def _market_features(
     close_over_prob: Optional[float],
     pinnacle_line: Optional[float],
     n_books: int = 0,
+    expected_total: Optional[float] = None,
 ) -> dict[str, float]:
     """市场特征。缺失一律 NaN。"""
     nan = float("nan")
@@ -222,6 +238,21 @@ def _market_features(
         out["sharp_deviation"] = consensus_line - pinnacle_line
     else:
         out["sharp_deviation"] = nan
+
+    # ── 开盘视角（全部赛前信息）──────────────────────────
+    #
+    # 为什么需要这层：模型原本只有**收盘**盘口这一个市场视角，
+    # 而开盘线本身就是市场对比赛的第一印象。
+    # 「开盘线 vs 模型预期」的偏离 = 市场与我们分歧多大，
+    # 偏离大的时候市场更可能是对的（或者反过来）。
+    #
+    # ★ 只能用赛前信息：`open_total` 是开盘时的线（赛前可得），
+    #   `expected_total` 是基于历史比赛的估计（赛前可得）。
+    #   **不能用 `close_total`** —— 收盘线是赛后信息。
+    out["open_vs_expected_gap"] = nan
+    out["open_line_vs_avg_total"] = nan
+    if open_total is not None and expected_total is not None:
+        out["open_vs_expected_gap"] = open_total - expected_total
 
     return out
 
@@ -340,6 +371,131 @@ def _player_roster_features(
     return out
 
 
+def _core_player_signals(
+    team_game_rows: list[list[Any]],
+    team: str,
+) -> dict[str, float]:
+    """个体粒度球员信号 —— 核心球员出勤缺口 + 首发连续性。
+
+    ## 为什么需要这层
+
+    `_player_roster_features` 的 3 个特征都是**全队聚合**口径。
+    其中 `absence_rate` 把「替补上场」和「主力打满」都算作「在场」——
+    主力伤停被轮换球员填上的夜晚，这个数几乎不动，
+    **真正的火力损失被聚合抹平了**。
+
+    实测（2026-11-28）：这 6 个聚合特征对模型的增量信息约等于零。
+    所以这层直接盯**个体**。
+
+    ## 三个信号
+
+    1. `core_absence_rate` —— 核心球员（滚动场均得分 Top3）近 W 场
+       「该打没打」的比例 = 缺阵核心数 / (核心数 × 球队场次)。
+    2. `core_minutes_loss` —— 核心球员近 W 场**累计分钟缺口**：
+       应有分钟（核心数 × 36 × 场次）减去实际分钟。
+       这是「火力损失」的绝对量，比缺阵率更贴近比赛总分。
+    3. `starter_continuity` —— 近 W 场首发 5 人的稳定度
+       = 1 - 相邻两场首发名单的平均换人率。阵容越稳定，进攻越可预测。
+
+    ## 核心球员怎么定
+
+    用**截至当前比赛**的场均得分取 Top3（不是固定名单）。
+    这是滚动口径，能自动跟随伤病导致的角色变化。
+
+    ## 数据结构
+
+    `team_game_rows` 是该队**逐场**的球员表现列表 ——
+    每个元素是一场比赛里该队所有上场的球员。
+    必须保留场次边界，否则算不出「某场谁没打」。
+
+    Args:
+        team_game_rows: 该队历史比赛的球员表现（逐场分组，按时间升序）。
+        team: 队名（仅用于日志）。
+
+    Returns:
+        3 个特征；无历史时全 NaN。
+    """
+    nan = float("nan")
+    out: dict[str, float] = {
+        "core_absence_rate": nan,
+        "core_minutes_loss": nan,
+        "starter_continuity": nan,
+    }
+
+    if not team_game_rows:
+        return out
+
+    games_count = len(team_game_rows)
+
+    # ── 核心球员：截至当前，场均得分 Top3 ──
+    points_sum: dict[int, int] = {}
+    appearances: dict[int, int] = {}
+    for rows in team_game_rows:
+        for row in rows:
+            pid = row.person_id
+            points_sum[pid] = points_sum.get(pid, 0) + (row.points or 0)
+            appearances[pid] = appearances.get(pid, 0) + 1
+
+    if not points_sum:
+        return out
+
+    avg_points = {
+        pid: points_sum[pid] / appearances[pid]
+        for pid in points_sum
+        if appearances[pid] > 0
+    }
+    core_ids = {
+        pid
+        for pid, _ in sorted(
+            avg_points.items(), key=lambda kv: (-kv[1], kv[0])
+        )[:CORE_PLAYER_COUNT]
+    }
+    if not core_ids:
+        return out
+
+    # ── 1. 缺阵率 ──
+    # 缺阵场次 = 球队场次 - 核心球员实际出场的场次
+    core_appearances = 0
+    for rows in team_game_rows:
+        appeared = {row.person_id for row in rows} & core_ids
+        core_appearances += len(appeared)
+    expected = len(core_ids) * games_count
+    out["core_absence_rate"] = (
+        max(0.0, (expected - core_appearances) / expected) if expected > 0 else nan
+    )
+
+    # ── 2. 分钟缺口 ──
+    actual_minutes = 0.0
+    for rows in team_game_rows:
+        for row in rows:
+            if row.person_id in core_ids:
+                actual_minutes += row.minutes or 0.0
+    expected_minutes = len(core_ids) * CORE_MINUTES_PER_GAME * games_count
+    out["core_minutes_loss"] = max(0.0, expected_minutes - actual_minutes)
+
+    # ── 3. 首发连续性 ──
+    starter_sets = [
+        {row.person_id for row in rows if row.starter} for rows in team_game_rows
+    ]
+    if len(starter_sets) < 2:
+        # 只有 1 场历史 -> 无法算换人率
+        out["starter_continuity"] = nan
+        return out
+
+    churn_rates = []
+    for prev, curr in zip(starter_sets, starter_sets[1:]):
+        if not prev or not curr:
+            continue
+        # 换人率 = 上一场首发里不再首发的比例
+        churn_rates.append(len(prev - curr) / len(prev))
+    if churn_rates:
+        out["starter_continuity"] = 1.0 - float(np.mean(churn_rates))
+    else:
+        out["starter_continuity"] = nan
+
+    return out
+
+
 def build_training_set(
     games: Sequence[dict[str, Any]],
     window: int = 10,
@@ -372,6 +528,8 @@ def build_training_set(
 
     # 球员历史（同一套防前视机制：处理第 i 场时只有第 0..i-1 场）
     player_history: dict[str, list[Any]] = {}
+    # 球员历史（按场次分组 —— 个体粒度特征需要知道「哪场比赛谁没打」）
+    player_games: dict[str, list[list[Any]]] = {}
     team_games: dict[str, int] = {}
 
     samples: list[TrainingSample] = []
@@ -385,6 +543,14 @@ def build_training_set(
         away_features = compute_team_features(team_history.get(away, []), window)
 
         features: dict[str, float] = {}
+
+        # 剧本特征（先算 —— 市场特征要用 script.expected_total
+        # 来构造「开盘线 vs 模型预期」的偏离）
+        from backend.features.team import GameScriptFeatures
+
+        script = GameScriptFeatures(home=home_features, away=away_features)
+        script_dict = script.as_dict()
+
         features.update(_market_features(
             consensus_line=game.get("close_total"),
             open_total=game.get("open_total"),
@@ -392,6 +558,7 @@ def build_training_set(
             close_over_prob=game.get("close_over_prob"),
             pinnacle_line=game.get("pinnacle_line"),
             n_books=game.get("n_books", 0),
+            expected_total=script_dict.get("script_expected_total"),
         ))
 
         for key, value in home_features.as_dict().items():
@@ -399,11 +566,7 @@ def build_training_set(
         for key, value in away_features.as_dict().items():
             features[f"away_{key}"] = value
 
-        # 剧本特征
-        from backend.features.team import GameScriptFeatures
-
-        script = GameScriptFeatures(home=home_features, away=away_features)
-        for key, value in script.as_dict().items():
+        for key, value in script_dict.items():
             features[key] = value
 
         features.update(_back_to_back_features(game_date, team_history, home, away))
@@ -412,6 +575,12 @@ def build_training_set(
         features.update(
             _player_roster_features(player_history, home, away, team_games, window)
         )
+
+        # 个体粒度球员信号（核心球员出勤缺口 + 首发连续性）
+        for prefix, team in (("home", home), ("away", away)):
+            signals = _core_player_signals(player_games.get(team) or [], team)
+            for key, value in signals.items():
+                features[f"{prefix}_{key}"] = value
 
         # 目标
         home_score = game.get("home_score")
@@ -462,9 +631,19 @@ def build_training_set(
             )
 
             # 球员历史 —— 同样放在特征计算之后
-            for row in game.get("player_stats") or []:
+            player_rows = game.get("player_stats") or []
+            for row in player_rows:
                 team = row.team
                 player_history.setdefault(team, []).append(row)
+
+            # 球员历史（按场次分组）—— 用于个体粒度特征
+            # 注意：一场比赛有两队，必须按队分别分桶，不能混进同一个 bucket
+            by_team: dict[str, list[Any]] = {}
+            for row in player_rows:
+                by_team.setdefault(row.team, []).append(row)
+            for team, rows in by_team.items():
+                player_games.setdefault(team, []).append(rows)
+
             team_games[home] = team_games.get(home, 0) + 1
             team_games[away] = team_games.get(away, 0) + 1
 

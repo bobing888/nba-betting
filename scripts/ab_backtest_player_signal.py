@@ -80,6 +80,19 @@ PLAYER_COLUMNS = (
     "away_absence_rate",
 )
 
+# 个体粒度球员列（核心球员出勤缺口 + 首发连续性）
+# 2026-11-28 新增：聚合层的 `absence_rate` 把「替补上场」和「主力打满」
+# 都算作在场，主力伤停被轮换球员填上时几乎不动 —— 真正的火力损失被抹平。
+# 这层直接盯个体，验证信息是否藏在球员个体层面。
+CORE_SIGNAL_COLUMNS = (
+    "home_core_absence_rate",
+    "away_core_absence_rate",
+    "home_core_minutes_loss",
+    "away_core_minutes_loss",
+    "home_starter_continuity",
+    "away_starter_continuity",
+)
+
 # 市场「收盘类」特征 —— 模型绝不能看（否则模型就是复述收盘线）
 MARKET_CLOSE_COLUMNS = (
     "close_total",
@@ -87,6 +100,12 @@ MARKET_CLOSE_COLUMNS = (
     "consensus_line",
     "no_vig_over_prob",
     "sharp_deviation",
+    # ★ 以下两列由**收盘**数据派生 —— 用收盘线算开盘→收盘的移动，
+    #   收盘线要到赛前最后一刻才有，是赛后信息。
+    #   实测踩过：接入 open_total 后 line_delta 变成 1223/1223 非空，
+    #   如果留在特征集里，回测数字是**乐观的前视泄漏**。
+    "line_delta",
+    "market_prob_delta",
 )
 
 # ── 诊断阈值 ──────────────────────────────────────────────
@@ -113,11 +132,26 @@ class Row:
 
 
 class RidgeResidualModel:
-    """岭回归：学「概率残差」（闭式解，可复现）。"""
+    """岭回归：学「概率残差」（闭式解，可复现）。
+
+    ## 为什么要标准化
+
+    岭回归对特征**尺度敏感** —— 梯度惩罚是 `alpha * ||w||^2`，
+    量级差 1000 倍的特征（比如「累计分钟缺口」0~8000 vs「缺阵率」0~0.8）
+    会主导正则化，把其余特征的系数压成 ≈0。
+
+    实测踩过：`core_minutes_loss` 的单变量系数显示 `+0.0000`
+    （不是没信号，是被尺度压扁了）。
+
+    所以 fit 时用**训练集**的均值/标准差做标准化，
+    predict 时复用同一套统计量（绝不能拿验证集重新算）。
+    """
 
     def __init__(self, alpha: float = 10.0) -> None:
         self.alpha = alpha
         self.w: np.ndarray = np.zeros(0)
+        self._mu: np.ndarray = np.zeros(0)
+        self._sd: np.ndarray = np.zeros(0)
 
     def _impute(self, X: np.ndarray) -> np.ndarray:
         """NaN -> 训练集列均值（用全量会泄漏验证集信息）。"""
@@ -133,6 +167,12 @@ class RidgeResidualModel:
             out[nan_mask] = np.take(means, np.where(nan_mask)[1])
         return out
 
+    def _standardize(self, X: np.ndarray) -> np.ndarray:
+        """用训练集统计量做标准化（predict 时复用同一套）。"""
+        if len(self._mu) == 0:
+            return X
+        return (X - self._mu) / self._sd
+
     def fit(self, X: np.ndarray, y: np.ndarray, base: np.ndarray) -> RidgeResidualModel:
         X_clean = self._impute(np.asarray(X, dtype=np.float64))
         y_arr = np.asarray(y, dtype=np.float64)
@@ -141,14 +181,25 @@ class RidgeResidualModel:
         self.w = np.zeros(n_features)
         if len(y_arr) == 0:
             return self
+
+        # 标准化（只用训练集统计量）
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            self._mu = np.nanmean(X_clean, axis=0)
+            sd = np.nanstd(X_clean, axis=0)
+        self._mu = np.where(np.isnan(self._mu), 0.0, self._mu)
+        self._sd = np.where(np.isnan(sd) | (sd == 0), 1.0, sd)
+        Z = self._standardize(X_clean)
+
         residual = y_arr - base_arr
-        gram = X_clean.T @ X_clean + self.alpha * np.eye(n_features)
-        self.w = np.linalg.solve(gram, X_clean.T @ residual)
+        gram = Z.T @ Z + self.alpha * np.eye(n_features)
+        self.w = np.linalg.solve(gram, Z.T @ residual)
         return self
 
     def predict(self, X: np.ndarray, base: np.ndarray) -> np.ndarray:
         X_clean = self._impute(np.asarray(X, dtype=np.float64))
-        probs = np.asarray(base, dtype=np.float64) + X_clean @ self.w
+        Z = self._standardize(X_clean)
+        probs = np.asarray(base, dtype=np.float64) + Z @ self.w
         return np.clip(probs, 0.001, 0.999)
 
 
@@ -160,11 +211,14 @@ def read_kaggle_raw() -> list[dict]:
             return list(csv.DictReader(io.TextIOWrapper(f, encoding="utf-8")))
 
 
-def build_rows() -> tuple[list[Row], list[Row]]:
-    """构造 A/B 两组特征。
+def build_rows() -> list[Row]:
+    """构造回测样本行。
+
+    A/B/C 三组用**同一批样本行**（同一场比赛、同一目标、同一市场基线），
+    只有特征列集合不同 —— 所以只构造一份。
 
     Returns:
-        (A 组行, B 组行) —— 行数与顺序完全一致，只是 features 不同。
+        样本行列表，按时间升序。
     """
     raw = read_kaggle_raw()
 
@@ -179,6 +233,10 @@ def build_rows() -> tuple[list[Row], list[Row]]:
             away_score = int(r["away_score"])
             close_total = float(r["close_total"])
             close_over_prob = float(r["close_over_prob"])
+            # 开盘线 —— Kaggle 100% 覆盖。
+            # ★ 之前这里写死 None，导致 open_total / line_delta /
+            #   market_prob_delta 三个特征全程 NaN，模型从没见过开盘视角。
+            open_total = float(r["open_total"])
         except (ValueError, KeyError):
             continue
         if not (0.0 < close_over_prob < 1.0):
@@ -186,6 +244,7 @@ def build_rows() -> tuple[list[Row], list[Row]]:
         kaggle_index[(gd, home, away)] = {
             "close_total": close_total,
             "close_over_prob": close_over_prob,
+            "open_total": open_total,
             "target_result": (
                 "over" if home_score + away_score > close_total else "under"
             ),
@@ -215,7 +274,7 @@ def build_rows() -> tuple[list[Row], list[Row]]:
                 "home_score": g["home_score"],
                 "away_score": g["away_score"],
                 "close_total": kg["close_total"],
-                "open_total": None,
+                "open_total": kg["open_total"],
                 "close_over_prob": kg["close_over_prob"],
                 "overtime": g["overtime"],
                 "player_stats": g["player_stats"],
@@ -224,15 +283,16 @@ def build_rows() -> tuple[list[Row], list[Row]]:
 
     print(f"DB 比赛 {len(db_games)} 场，与 Kaggle 关联上 {len(games)} 场")
     if not games:
-        return [], []
+        return []
 
     training_set = build_training_set(games)
     print(f"训练集样本 {len(training_set)}，特征 {len(training_set.columns)}")
 
     sample_by_game = {s.game_id: s for s in training_set.samples}
 
-    a_rows: list[Row] = []
-    b_rows: list[Row] = []
+    # A/B/C 三组用**完全相同**的样本行 —— 只有特征列集合不同。
+    # 所以这里只构造一份，三组共用（构造三份是冗余的）。
+    rows: list[Row] = []
     for g in games:
         sample = sample_by_game.get(g["game_id"])
         if sample is None:
@@ -246,10 +306,9 @@ def build_rows() -> tuple[list[Row], list[Row]]:
             target_result=kg["target_result"],
             close_over_prob=kg["close_over_prob"],
         )
-        a_rows.append(Row(**common, features=dict(sample.features)))
-        b_rows.append(Row(**common, features=dict(sample.features)))
+        rows.append(Row(**common, features=dict(sample.features)))
 
-    return a_rows, b_rows
+    return rows
 
 
 def history_columns(exclude_player: bool = False) -> list[str]:
@@ -262,11 +321,15 @@ def history_columns(exclude_player: bool = False) -> list[str]:
     两组特征集完全相同，岭回归系数解出来也一样，
     结果就是 Brier **一位小数都不变**（实测踩过这个坑）。
 
-    所以 A 组必须显式把球员列剔除，B 组再把它们加回来。
+    所以 A 组必须显式把**所有**球员列剔除，B/C 组再把它们加回来。
+    注意 `PLAYER_COLUMNS` 和 `CORE_SIGNAL_COLUMNS` 都要排除 ——
+    漏掉任何一个都会让基线组偷看到个体信号（实测踩过：
+    A/B/C 重叠 6 列，脚本直接报错退出）。
     """
     excluded = set(MARKET_CLOSE_COLUMNS)
     if exclude_player:
         excluded |= set(PLAYER_COLUMNS)
+        excluded |= set(CORE_SIGNAL_COLUMNS)
     return [c for c in FEATURE_COLUMNS if c not in excluded]
 
 
@@ -416,8 +479,8 @@ def feature_diagnostics(
 
 
 def main() -> int:
-    a_rows, b_rows = build_rows()
-    if not a_rows:
+    rows = build_rows()
+    if not rows:
         print("❌ 没有可用的样本（DB 里还没有 2025-26 赛季的 boxscore）")
         return 1
 
@@ -425,59 +488,69 @@ def main() -> int:
     # 回测结果会显示「改善 0.0000」这种无意义的数字（实测踩过）。
     base_cols = history_columns(exclude_player=True)
     player_cols = [c for c in PLAYER_COLUMNS if c in FEATURE_COLUMNS]
+    core_cols = [c for c in CORE_SIGNAL_COLUMNS if c in FEATURE_COLUMNS]
     b_cols = base_cols + player_cols
+    c_cols = base_cols + player_cols + core_cols
 
     print(f"\nA 组特征数: {len(base_cols)}")
-    print(f"B 组特征数: {len(b_cols)}（+{len(player_cols)} 个球员列）")
-    overlap = set(base_cols) & set(player_cols)
+    print(f"B 组特征数: {len(b_cols)}（+{len(player_cols)} 个聚合球员列）")
+    print(f"C 组特征数: {len(c_cols)}（+{len(core_cols)} 个个体球员列）")
+    overlap = set(base_cols) & (set(player_cols) | set(core_cols))
     if overlap:
-        print(f"❌ A/B 特征集重叠 {len(overlap)} 列 —— A/B 对比无意义")
+        print(f"❌ A/B/C 特征集重叠 {len(overlap)} 列 —— 对比无意义")
         return 1
-    print("✅ A/B 特征集无重叠")
+    print("✅ A/B/C 特征集无重叠")
 
-    result_a = run_group(a_rows, base_cols, "A: 基线（无球员信号）")
-    result_b = run_group(b_rows, b_cols, "B: +球员信号")
+    result_a = run_group(rows, base_cols, "A: 基线（无球员信号）")
+    result_b = run_group(rows, b_cols, "B: +聚合球员信号")
+    result_c = run_group(rows, c_cols, "C: +个体球员信号")
 
     print()
-    print("=" * 78)
-    print("A/B 回测结果")
-    print("=" * 78)
-    print(f"{'指标':<26}{'A 无球员':>16}{'B +球员':>16}{'改善':>18}")
-    print("-" * 78)
+    print("=" * 92)
+    print("A/B/C 回测结果")
+    print("=" * 92)
+    print(
+        f"{'指标':<24}{'A 基线':>14}{'B +聚合':>14}{'C +个体':>14}"
+        f"{'C vs A':>14}{'判定':>12}"
+    )
+    print("-" * 92)
 
-    def line(name: str, a: float, b: float, lower_better: bool = True) -> None:
-        delta = b - a
+    def line(name: str, a: float, b: float, c: float, lower_better: bool = True) -> None:
+        delta = c - a
         better = (delta < 0) if lower_better else (delta > 0)
         mark = "改善" if better else "变差"
-        print(f"{name:<26}{a:>16.4f}{b:>16.4f}{delta:>+16.4f} {mark}")
-
-    print(f"{'样本数':<26}{result_a['n']:>16}{result_b['n']:>16}")
-    print("-" * 78)
-    line("Brier（模型）", result_a["model_brier"], result_b["model_brier"])
-    line("Brier（市场基线）", result_a["market_brier"], result_b["market_brier"])
-    print()
-    line("Log loss（模型）", result_a["model_logloss"], result_b["model_logloss"])
-    line("Log loss（市场基线）", result_a["market_logloss"], result_b["market_logloss"])
-    print()
-    line("平均 CLV", result_a["mean_clv"], result_b["mean_clv"], lower_better=False)
-    print("=" * 78)
-
-    print()
-    delta_brier = result_a["model_brier"] - result_b["model_brier"]
-    if delta_brier > 0:
-        print(f"✅ 球员信号让 Brier 改善了 {delta_brier:.4f}")
-    else:
-        print(f"❌ 球员信号让 Brier 变差了 {-delta_brier:.4f}")
-
-    if result_b["model_brier"] < result_b["market_brier"]:
         print(
-            f"✅ B 组模型**压过了市场基线**"
-            f"（{result_b['model_brier']:.4f} < {result_b['market_brier']:.4f}）"
+            f"{name:<24}{a:>14.4f}{b:>14.4f}{c:>14.4f}"
+            f"{delta:>+14.4f} {mark}"
+        )
+
+    print(f"{'样本数':<24}{result_a['n']:>14}{result_b['n']:>14}{result_c['n']:>14}")
+    print("-" * 92)
+    line("Brier（模型）", result_a["model_brier"], result_b["model_brier"], result_c["model_brier"])
+    line("Brier（市场基线）", result_a["market_brier"], result_b["market_brier"], result_c["market_brier"])
+    print()
+    line("Log loss（模型）", result_a["model_logloss"], result_b["model_logloss"], result_c["model_logloss"])
+    line("Log loss（市场基线）", result_a["market_logloss"], result_b["market_logloss"], result_c["market_logloss"])
+    print()
+    line("平均 CLV", result_a["mean_clv"], result_b["mean_clv"], result_c["mean_clv"], lower_better=False)
+    print("=" * 92)
+
+    print()
+    delta_brier = result_a["model_brier"] - result_c["model_brier"]
+    if delta_brier > 0:
+        print(f"✅ 个体球员信号让 Brier 改善了 {delta_brier:.4f}")
+    else:
+        print(f"❌ 个体球员信号让 Brier 变差了 {-delta_brier:.4f}")
+
+    if result_c["model_brier"] < result_c["market_brier"]:
+        print(
+            f"✅ C 组模型**压过了市场基线**"
+            f"（{result_c['model_brier']:.4f} < {result_c['market_brier']:.4f}）"
         )
     else:
         print(
-            f"❌ B 组模型**仍差于市场基线**"
-            f"（{result_b['model_brier']:.4f} > {result_b['market_brier']:.4f}）"
+            f"❌ C 组模型**仍差于市场基线**"
+            f"（{result_c['model_brier']:.4f} > {result_c['market_brier']:.4f}）"
         )
 
     # ── 诊断：为什么没改善 ──────────────────────────────
@@ -485,7 +558,7 @@ def main() -> int:
     print("=" * 78)
     print("诊断：球员特征为什么没有增量")
     print("=" * 78)
-    diag = feature_diagnostics(a_rows, base_cols, player_cols)
+    diag = feature_diagnostics(rows, base_cols, player_cols + core_cols)
 
     print("\n[1] 单变量预测力（只用 base + 1 个特征）")
     print(f"    {'特征':<26}{'系数':>10}{'Brier':>10}{'vs 基线':>11}")
