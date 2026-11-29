@@ -100,6 +100,74 @@ class TotalLine(Base):
         )
 
 
+class SpreadLine(Base):
+    """一条让分盘口线 —— **只作信号，不作下注标的**。
+
+    ## 为什么单独一张表
+
+    `total_line` 有硬约束「只做 over/under，防止混入让分盘」。
+    本项目仍然**只下注大小分** —— 让分盘进来只是为了算一个信号：
+
+    > `open_favorite_margin`（开盘主队让分）
+    > → 主队大热门 → 第三节碾压 → 垃圾时间刷分 → 总分超预期
+    > → 而收盘线没给这个机制定价（热门组收盘 over 概率几乎正好 50%）
+
+    实测（2025-26 全赛季 1,315 场）：开盘主队让分 ≥ +6 的 213 场，
+    实际 Over 命中率 56.81% vs 市场收盘概率 49.98% → edge +6.83%，
+    逐月 ROI 6/7 为正。
+
+    混进 `total_line` 会破坏那张表的语义（`line` 含义相反：
+    总分线 225.5 vs 让分线 -6.5），所以独立成表。
+
+    ## line 方向
+
+    存**主队视角**：`line = -6.5` 表示主队让 6.5 分（主队热门）。
+    `home_favorite_margin = -line`（正 = 主队热门）。
+    """
+
+    __tablename__ = "spread_line"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    # 存 NBA 官方 game_id（映射后）。映射不上的行不入库。
+    game_id: Mapped[str] = mapped_column(
+        String(20), ForeignKey("game.game_id"), nullable=False, index=True
+    )
+    source: Mapped[str] = mapped_column(String(30), nullable=False)
+    source_ref: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
+    book: Mapped[str] = mapped_column(String(40), nullable=False, index=True)
+
+    # 让分线（主队视角）：-6.5 = 主队让 6.5 分
+    line: Mapped[float] = mapped_column(Float, nullable=False)
+    # "home" | "away" —— 该行的 side 是谁的视角（两条线各存一行）
+    side: Mapped[str] = mapped_column(String(10), nullable=False)
+
+    open_odds: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    open_ts: Mapped[Optional[datetime]] = mapped_column(UtcDateTime(), nullable=True)
+    close_odds: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    close_ts: Mapped[Optional[datetime]] = mapped_column(UtcDateTime(), nullable=True)
+    movement_pp: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "game_id", "source", "book", "line", "side",
+            name="uq_spread_line_game_source_book_line_side",
+        ),
+        Index("ix_spread_line_game_book", "game_id", "book"),
+        Index("ix_spread_line_source_ref", "source", "source_ref"),
+    )
+
+    @property
+    def home_favorite_margin(self) -> float:
+        """主队热门程度（分）。正 = 主队让分，负 = 客队让分。"""
+        return -self.line
+
+    def __repr__(self) -> str:
+        return (
+            f"<SpreadLine {self.game_id} {self.book} {self.side} {self.line} "
+            f"open={self.open_odds} close={self.close_odds}>"
+        )
+
+
 class OddsSnapshot(Base):
     """实时盘口快照（append-only 时间序列）。
 

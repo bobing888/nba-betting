@@ -7,7 +7,7 @@ from backend.models.base import Base
 from backend.models.game import Game, Team
 from backend.models.player import Player, PlayerGameStat
 from backend.models.recommendation import Recommendation
-from backend.models.totals import OddsSnapshot, TotalLine
+from backend.models.totals import OddsSnapshot, SpreadLine, TotalLine
 
 __all__ = [
     "Base",
@@ -17,5 +17,6 @@ __all__ = [
     "PlayerGameStat",
     "Recommendation",
     "TotalLine",
+    "SpreadLine",
     "OddsSnapshot",
 ]

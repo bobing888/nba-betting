@@ -110,6 +110,53 @@ def _flag(value: Any) -> bool:
     return text in ("1", "true", "yes")
 
 
+@dataclass(frozen=True)
+class SpreadLineRow:
+    """一条让分盘口记录（某公司某条线的 home 或 away 侧）。
+
+    ## 让分线方向
+
+    theoddsgap 的 `line` 是**主队视角**：
+    - `line = -6.5` -> 主队让 6.5 分（主队是热门）
+    - `line = +6.5` -> 客队让 6.5 分（主队是受让方）
+
+    所以 `home_favorite_margin = -line`：
+    正数 = 主队热门，负数 = 客队热门。
+
+    ## 为什么采集让分
+
+    「主队大热门 -> 总分被低估」的 edge（2026-11-28 实测，
+    开盘让分 ≥ +6 组：实际 Over 命中率 56.81% vs 市场收盘概率 49.98%，
+    edge +6.83%，逐月 6/7 为正）。
+
+    机制：主队大热门 -> 第三节碾压 -> 垃圾时间刷分 -> 总分超预期，
+    而收盘线没给这个机制定价。
+
+    ★ 必须用**开盘**让分（`earliest_ts` 时刻）—— 收盘后才知道就没意义了。
+    """
+
+    source: str
+    source_ref: str
+    book: str
+    line: float
+    side: str  # "home" | "away"
+    open_odds: Optional[float]
+    open_ts: Optional[datetime]
+    close_odds: Optional[float]
+    close_ts: Optional[datetime]
+    movement_pp: Optional[float]
+    close_best_flag: bool
+    away: str
+    home: str
+    commence_time: Optional[datetime]
+    game_id: str
+
+    @property
+    def home_favorite_margin(self) -> float:
+        """主队热门程度（分）。正 = 主队让分，负 = 客队让分。"""
+        return -self.line
+
+
 class OddsGapCollector:
     """TheOddsGap 大小分盘口采集器。"""
 
@@ -168,6 +215,61 @@ class OddsGapCollector:
                 )
             )
 
+        return rows
+
+    def parse_spreads(self, raw: bytes) -> list[SpreadLineRow]:
+        """解析 CSV -> SpreadLineRow 列表（只保留 `spread` 市场）。
+
+        与 `parse`（总分）分开：两者字段语义不同（`line` 含义相反），
+        混在一起会让「主队让分」方向搞反。
+        """
+        text = raw.decode("utf-8-sig", errors="replace")
+        reader = csv.DictReader(io.StringIO(text))
+
+        rows: list[SpreadLineRow] = []
+        for record in reader:
+            if (record.get("market") or "").strip() != "spread":
+                continue
+
+            line = _opt_float(record.get("line"))
+            if line is None:
+                continue
+
+            side = (record.get("side") or "").strip().lower()
+            if side not in ("home", "away"):
+                logger.debug("skipping unknown spread side %r", side)
+                continue
+
+            rows.append(
+                SpreadLineRow(
+                    source=self.source,
+                    source_ref=(record.get("game_id") or "").strip(),
+                    book=(record.get("book") or "").strip(),
+                    line=line,
+                    side=side,
+                    open_odds=_opt_float(record.get("earliest_american_odds")),
+                    open_ts=optional_parse_iso(record.get("earliest_ts")),
+                    close_odds=_opt_float(record.get("close_american_odds")),
+                    close_ts=optional_parse_iso(record.get("close_ts")),
+                    movement_pp=_opt_float(record.get("movement_pp")),
+                    close_best_flag=_flag(record.get("close_best_flag")),
+                    away=(record.get("away") or "").strip(),
+                    home=(record.get("home") or "").strip(),
+                    commence_time=optional_parse_iso(record.get("commence_time")),
+                    game_id=(record.get("game_id") or "").strip(),
+                )
+            )
+
+        return rows
+
+    def fetch_spreads(self) -> list[SpreadLineRow]:
+        """下载并解析全部让分盘口。"""
+        rows = self.parse_spreads(self.download())
+        logger.info(
+            "oddsgap: parsed %s spread lines across %s games",
+            len(rows),
+            len({r.source_ref for r in rows}),
+        )
         return rows
 
     def fetch_totals(self) -> list[TotalLineRow]:
